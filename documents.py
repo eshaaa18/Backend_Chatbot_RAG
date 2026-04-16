@@ -1,3 +1,4 @@
+
 from fastapi import APIRouter, UploadFile, File, HTTPException, Form
 import os
 import uuid
@@ -6,6 +7,8 @@ import random
 from chunking import process_pdf
 from embedding import generate_embeddings
 from test_extract import extract_text
+from question_extractor import extract_exam_questions
+from ai_question_extractor import extract_questions_ai
 
 router = APIRouter(prefix="/documents", tags=["Documents"])
 
@@ -15,18 +18,15 @@ os.makedirs(UPLOAD_DIR, exist_ok=True)
 documents_db = []
 
 
-# ================= CLEAN TEXT =================
 def clean_text(text):
     text = text.replace("\n", " ").replace("\t", " ")
     text = re.sub(r"\s+", " ", text)
-    text = re.sub(r"[^a-zA-Z0-9., ]", "", text)
+    text = re.sub(r"[^a-zA-Z0-9.,() ]", "", text)
     return text.strip()
 
 
-# ================= QUESTION GENERATOR =================
 def generate_questions(text, mode="text"):
     text = clean_text(text)
-
     sentences = re.split(r'[.!?]', text)
 
     questions = []
@@ -42,7 +42,6 @@ def generate_questions(text, mode="text"):
     for s in sentences:
         s = s.strip()
 
-        # 🔥 OCR MODE (UNCHANGED)
         if mode == "ocr":
             if (
                 len(s) < 30 or
@@ -57,11 +56,8 @@ def generate_questions(text, mode="text"):
             topic = s[:60]
             q = random.choice(patterns).format(topic)
 
-            questions.append({
-                "question": q
-            })
+            questions.append({"question": q})
 
-        # ✅ TEXT PDF MODE (IMPROVED)
         else:
             if (
                 len(s) < 40 or
@@ -74,12 +70,9 @@ def generate_questions(text, mode="text"):
                 continue
 
             topic = s[:80]
-
             q = random.choice(patterns).format(topic)
 
-            questions.append({
-                "question": q
-            })
+            questions.append({"question": q})
 
         if len(questions) == 5:
             break
@@ -87,7 +80,6 @@ def generate_questions(text, mode="text"):
     return questions
 
 
-# ================= GET ALL =================
 @router.get("/", summary="Get all documents")
 def get_documents():
     return [
@@ -100,7 +92,6 @@ def get_documents():
     ]
 
 
-# ================= GET ONE =================
 @router.get("/{doc_id}", summary="Get document by ID")
 def get_document(doc_id: int):
     for doc in documents_db:
@@ -113,7 +104,6 @@ def get_document(doc_id: int):
     raise HTTPException(status_code=404, detail="Document not found")
 
 
-# ================= UPLOAD =================
 @router.post("/upload", summary="Upload → Extract → Questions")
 async def upload_document(file: UploadFile = File(...)):
 
@@ -123,36 +113,41 @@ async def upload_document(file: UploadFile = File(...)):
     with open(file_path, "wb") as f:
         f.write(await file.read())
 
-    print("📂 File saved:", file_path)
-
     text = extract_text(file_path)
 
-    # 🔥 Detect OCR vs TEXT automatically
     mode = "text"
 
     if len(text.strip()) < 100:
-        print("⚠️ Using OCR fallback...")
         text = process_pdf(file_path, file_id)
         mode = "ocr"
 
     if len(text.strip()) == 0:
         raise HTTPException(status_code=400, detail="No text extracted")
 
-    print("✅ Text length:", len(text))
-
     try:
         generate_embeddings(file_id)
     except:
-        print("⚠️ embeddings skipped")
+        pass
 
-    # 🔥 Pass mode here
-    questions = generate_questions(text, mode=mode)
+    # 🔥 STEP 1: Try AI extraction
+    try:
+        questions = await extract_questions_ai(text)
+    except:
+        questions = []
+
+    # 🔥 STEP 2: Fallback to regex
+    if not questions or len(questions) == 0:
+        questions = extract_exam_questions(text)
+
+    # 🔥 STEP 3: Final fallback (generated)
+    if not questions or len(questions) == 0:
+        questions = generate_questions(text, mode=mode)
 
     doc = {
         "id": len(documents_db) + 1,
         "filename": file.filename,
         "document_id": file_id,
-        "text": text,   # ⚠️ IMPORTANT
+        "text": text,
         "questions": questions
     }
 
@@ -168,7 +163,6 @@ async def upload_document(file: UploadFile = File(...)):
     }
 
 
-# ================= DELETE =================
 @router.delete("/{doc_id}", summary="Delete document")
 def delete_document(doc_id: int):
     for doc in documents_db:
@@ -179,7 +173,6 @@ def delete_document(doc_id: int):
     raise HTTPException(status_code=404, detail="Document not found")
 
 
-# ================= SIMPLE UPLOAD =================
 @router.post("/upload-file", summary=" Simple Upload UI")
 async def upload_file_ui(file: UploadFile = File(...), title: str = Form(...)):
     file_path = f"{UPLOAD_DIR}/{file.filename}"
